@@ -9,7 +9,7 @@ def stress_degradation_drop(success_0ms: float, success_200ms: float) -> float:
 
     Giá trị DƯƠNG nghĩa là hệ thống bị tụt hiệu năng dưới áp lực độ trễ (ví dụ 0.90 -> 0.58 => drop = +0.32).
     """
-    return float(success_200ms) - float(success_0ms)
+    return float(success_0ms) - float(success_200ms)
 
 
 def evaluate_release_gate(evidence: dict, thresholds: dict) -> dict:
@@ -41,7 +41,31 @@ def evaluate_release_gate(evidence: dict, thresholds: dict) -> dict:
 
     Trả về `{"passed_all": bool, "rules": dict[str, bool], "failed_rules": list[str], "decision": str}`.
     """
-    raise NotImplementedError("TODO CP5: evaluate_release_gate")
+    rules = {
+        "R1_replay_reproducible": bool(evidence["manifest_valid"]) and bool(evidence["replay_within_tol"]),
+        "R2_realtime_latency": float(evidence["frame_drop_rate"]) <= float(thresholds["max_frame_drop_rate"]),
+        "R3_slice_non_regression": float(evidence["min_slice_delta"]) >= -float(thresholds["max_slice_regression"]),
+        "R4_closed_loop_wilson": float(evidence["closed_loop_wilson_low"]) >= float(thresholds["min_wilson_low"]),
+        "R5_scenario_grid_safety": float(evidence["reactive_grid_crash_rate"]) <= float(thresholds["max_grid_crash_rate"]),
+        "R6_latency_robustness": float(evidence["stress_200ms_success"]) >= float(thresholds["min_stress_200ms_success"]),
+    }
+    failed_rules = [k for k, ok in rules.items() if not ok]
+    passed_all = len(failed_rules) == 0
+    if (
+        float(evidence["min_slice_delta"]) < float(thresholds["rollback_slice_delta"])
+        or float(evidence["reactive_grid_crash_rate"]) > float(thresholds["rollback_crash_rate"])
+    ):
+        decision = "ROLLBACK"
+    elif passed_all:
+        decision = "PROMOTE"
+    else:
+        decision = "HOLD"
+    return {
+        "passed_all": passed_all,
+        "rules": rules,
+        "failed_rules": failed_rules,
+        "decision": decision,
+    }
 
 
 def choose_release_plan(candidate_reports: dict[str, dict]) -> dict:
@@ -60,7 +84,24 @@ def choose_release_plan(candidate_reports: dict[str, dict]) -> dict:
     Trả về dict:
         `{"selected_candidate": str, "action": str, "promoted_candidates": list[str], "blocked_candidates": list[str]}`.
     """
-    raise NotImplementedError("TODO CP5: choose_release_plan")
+    promoted = sorted(k for k, v in candidate_reports.items() if v["gate"]["decision"] == "PROMOTE")
+    blocked = sorted(k for k, v in candidate_reports.items() if v["gate"]["decision"] != "PROMOTE")
+    if promoted:
+        max_lo = max(float(candidate_reports[k]["closed_loop_wilson_low"]) for k in promoted)
+        selected = min(
+            k for k in promoted
+            if abs(float(candidate_reports[k]["closed_loop_wilson_low"]) - max_lo) <= 1e-12
+        )
+        action = "PROMOTE"
+    else:
+        selected = "keep_v1"
+        action = "HOLD_ALL"
+    return {
+        "selected_candidate": selected,
+        "action": action,
+        "promoted_candidates": promoted,
+        "blocked_candidates": blocked,
+    }
 
 
 def tune_safety_shield(tuning_scenarios: list[dict], run_episode_fn) -> dict:
@@ -90,7 +131,49 @@ def tune_safety_shield(tuning_scenarios: list[dict], run_episode_fn) -> dict:
     Trả về dict:
         `{"shield_ttc_s": float, "shield_brake": float, "tuning_collision_rate": float, "tuning_mean_score": float}`.
     """
-    raise NotImplementedError("TODO CP5: tune_safety_shield")
+    ttc_grid = (0.8, 1.1, 1.4, 1.8, 2.4)
+    brake_grid = (1.6, 2.0, 2.3)
+    best: dict | None = None
+    n_sc = len(tuning_scenarios)
+    for ttc in ttc_grid:
+        for brk in brake_grid:
+            crashes = 0
+            scores: list[float] = []
+            for sc in tuning_scenarios:
+                ep = run_episode_fn(
+                    "PercMLP",
+                    sc,
+                    follower_mode="reactive",
+                    shield_ttc_s=ttc,
+                    shield_brake=brk,
+                )
+                if bool(ep.get("collided", False)):
+                    crashes += 1
+                    scores.append(0.0)
+                else:
+                    s = (
+                        float(ep.get("progress", 0.0))
+                        * (0.8 ** int(ep.get("near_misses", 0)))
+                        * (0.9 ** int(ep.get("hard_brakes", 0)))
+                    )
+                    scores.append(s)
+            cr = float(crashes / n_sc) if n_sc else 0.0
+            ms = float(np.mean(scores)) if scores else 0.0
+            cand = {
+                "shield_ttc_s": float(ttc),
+                "shield_brake": float(brk),
+                "tuning_collision_rate": cr,
+                "tuning_mean_score": ms,
+            }
+            if best is None:
+                best = cand
+            elif cr < best["tuning_collision_rate"] - 1e-9 or (
+                abs(cr - best["tuning_collision_rate"]) <= 1e-9
+                and ms > best["tuning_mean_score"] + 1e-9
+            ):
+                best = cand
+    assert best is not None
+    return best
 
 
 def safe_policy_action(obs: dict) -> float:
@@ -125,4 +208,53 @@ def safe_policy_action(obs: dict) -> float:
     Tiêu chí chấm phân bậc liên tục trên gói Release cuối buổi:
         Không va chạm + hoàn thành tiến độ lộ trình + hạn chế suýt va (`near_miss`) và phanh giật (`hard_brake`).
     """
-    raise NotImplementedError("TODO CP5: safe_policy_action")
+    v_ego = float(obs["v_ego"])
+    v_cruise = float(obs["v_cruise"])
+    obs_gap = obs.get("obs_gap")
+    obs_v_lead = obs.get("obs_v_lead")
+    obs_age = float(obs.get("obs_age_s", 0.0))
+    delay_s = float(obs.get("est_delay_s", 0.10))
+    road_wet = bool(obs.get("road_wet", False))
+
+    if obs_gap is None:
+        return float(np.clip(2.0 * (v_cruise - v_ego), -1.8, 1.0))
+
+    gap = float(obs_gap)
+    v_lead = max(0.0, float(obs_v_lead) if obs_v_lead is not None else 0.0)
+    # Khi khung bị rớt (obs_age > 0), người đi bộ có thể đã giảm tốc đột ngột hoặc gap thực nhỏ hơn
+    v_lead_eff = v_lead * max(0.0, 1.0 - 1.5 * obs_age)
+    v_close = max(0.0, v_ego - v_lead_eff)
+
+    # Bù độ trễ điều khiển + tuổi khung cảm biến + biên an toàn cho nhiễu đo
+    lookahead_s = delay_s + 0.05 + obs_age
+    gap_pred = gap - v_close * lookahead_s - 0.5 * v_lead * obs_age
+
+    b_eff = 0.55 if road_wet else 1.0
+    s_min = 0.55 if road_wet else 0.28
+    th = 0.90 + 0.6 * delay_s + (0.25 if road_wet else 0.0)
+    s_star = 0.85 + s_min + v_ego * th + 0.30 * v_close
+
+    # Gia tốc tự do bám v_cruise
+    a_free = 1.6 * (v_cruise - v_ego)
+    # Gia tốc hãm động học (theo lực phanh hiệu dụng)
+    a_kin = -(v_close * v_close) / (2.0 * max(gap_pred - s_min, 0.08))
+    # Điều khiển bám khoảng cách mượt kiểu PD
+    a_pd = 0.65 * (gap_pred - s_star) - 1.10 * v_close
+
+    # Chọn lệnh an toàn nhưng vẫn giữ tiến độ
+    a_phys = min(a_free, a_pd)
+    if v_close > 0.05:
+        ttc_pred = gap_pred / v_close
+        if ttc_pred < (1.15 + delay_s + (0.30 if road_wet else 0.0)) or gap_pred < s_star:
+            a_phys = min(a_phys, a_kin - 0.20)
+
+    # Bù suy giảm lực phanh trên mặt đường ướt
+    a_cmd = (a_phys / b_eff) if (a_phys < 0.0 and road_wet) else a_phys
+
+    # Giữ nhẹ trên ngưỡng hard_brake (-1.95) trừ khi thực sự khẩn cấp để tránh phạt phanh giật
+    req_decel = (v_close * v_close) / (2.0 * max(gap_pred - 0.15, 0.05))
+    emergency = gap_pred <= 0.35 or req_decel > 1.92 or (v_close > 0.2 and gap_pred / v_close < 0.55)
+    if not emergency and not road_wet:
+        a_cmd = max(a_cmd, -1.92)
+
+    return float(np.clip(a_cmd, -2.4, 1.0))

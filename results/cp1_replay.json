@@ -1,0 +1,39 @@
+{
+  "valid_manifest_check": {
+    "valid": true,
+    "missing": []
+  },
+  "incomplete_manifest_check": {
+    "valid": false,
+    "missing": [
+      "model_sha256"
+    ]
+  },
+  "gpu_rerun_comparison": {
+    "within_tol": true,
+    "max_abs_diff": 4e-05,
+    "mismatch_ratio": 0.0
+  },
+  "message_order_bug_comparison": {
+    "within_tol": false,
+    "max_abs_diff": 0.22,
+    "mismatch_ratio": 0.026667
+  },
+  "v1_mean_latency_ms": 18.500738,
+  "v2_mean_latency_ms": 27.385153,
+  "v1_frame_drop_rate": 0.0,
+  "v2_frame_drop_rate": 0.17,
+  "perception_slice_diff": {
+    "deltas": {
+      "day_clear": -0.005,
+      "day_occluded": -0.08,
+      "night_clear": 0.068,
+      "night_rain": 0.46
+    },
+    "min_delta": -0.08,
+    "regressed_slices": [
+      "day_occluded"
+    ],
+    "mean_delta": 0.11075
+  }
+}
